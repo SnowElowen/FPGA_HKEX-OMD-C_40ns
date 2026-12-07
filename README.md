@@ -88,8 +88,6 @@ This was the starting environment:
 - public documentation
 - repeated engineering iteration
 
-![lab](img/mylab.jpeg)
-
 Every RTL file, every testbench, every timing report, every post-simulation result, every architecture revision, and every physical-layer correction came from independent learning: reading documentation, writing code, breaking assumptions, debugging simulations, studying timing paths, and learning how FPGA hardware actually behaves through FDREs, LUTs, routing wires, GTH configuration, CDC boundaries, and post-implementation evidence.
 
 This repository is the record of that process.
