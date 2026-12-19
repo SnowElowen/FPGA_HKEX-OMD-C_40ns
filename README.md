@@ -1,302 +1,215 @@
 # SnowSakura-FPGA
 
-## 43 ns A/B Market-Data Architecture — HKEX OMD-C on ZU15EG
+**43 ns-class A/B Market-Data Path — HKEX OMD-C on ZU15EG**
 
-**2026-11-26: HKEX OMD-C RX/TX and A/B arbitration completed on ZU15EG. Next: NIC replay and independent nanosecond timestamping for P50, P99 and P99.9.**
+Custom ultra-low-latency FPGA market-data pipeline built from the transceiver pins up: `10.3125 Gb/s` GTH RAW32, deterministic RX framing, fixed-offset HKEX OMD-C parsing, 2-cycle Line A/B arbitration, and TX release.
 
-SnowSakura drives market data through custom FPGA hardware: GTH RAW32, RX normalization, OMD-C parsing, A/B arbitration and TX release. Every cycle is accounted for, from the transceiver to registered logic and physical routing.
+> **Latest milestone (2026-11-26):** Frozen Golden GTH IP (RX/TX dual buffer bypass), optical scrambled RAW32 RX/TX, auto-alignment, OMD-C parser, and 4-case Line A/B arbitration running on ZU15EG silicon.  
+> **Next:** 10GbE NIC replay + independent KU040 hardware nanosecond timestamping (`P50 / P99 / P99.9`).
 
-| Platform / performance | Specification |
+---
+
+## Architecture & Spec
+
+```text
+GTH RAW32 (X0Y6/X0Y7, Dual Bypass)
+   │
+   ▼
+RX Capture / Auto-Align / Framing ──► HKEX OMD-C Parser ──► 2-Cycle A/B Arbiter ──► TX Release
+```
+
+| Parameter | Value |
 |---|---|
-| FPGA | XCZU15EG-FFVB1156-2-I; VU9P physical architecture research |
-| Interface | 10.3125 Gb/s GTH RAW32 |
-| Golden GTH | X0Y6 / X0Y7, RX and TX Buffer Bypass, QPLL0 |
-| Nominal user clock | 322.265625 MHz — 3.103030 ns per cycle |
-| Fabric timing constraint | 322.56 MHz over-constraint |
-| A/B wire-to-wire design target | **approximately 43 ns** |
-| Current milestone | Golden GTH IP, optical RX/TX, automatic alignment, OMD-C parser and A/B arbitration completed |
-| Next | NIC replay and independent nanosecond timestamping / latency statistics |
+| Target FPGA | `XCZU15EG-FFVB1156-2-I` (plus `VU9P` physical-scaling study) |
+| Line Interface | `10.3125 Gb/s` GTH RAW32, SFP+ optical |
+| Golden GTH IP | Vivado 2022.2 / GT Wizard 1.7, `X0Y6 / X0Y7` (`X0Y7` TX/RX master), RX & TX Buffer Bypass, `125 MHz` QPLL0 |
+| Nominal User Clock | `322.265625 MHz` (`3.103030 ns` / cycle) |
+| Fabric STA Constraint | `322.56 MHz` over-constraint |
+| A/B Wire-to-Wire Target | **~43 ns** (`42.82 ns` budget) |
+| Next Target Protocols | CME, LSE, NASDAQ (reusing Golden GTH baseline) |
 
-### The 43 ns Attack Plan
+### 43 ns Latency Budget
 
-| Budget component | Allocation |
-|---|---:|
-| GTH PMA/PCS and associated physical-path allowance | ~18 ns |
-| Existing fabric baseline | 6 cycles ≈ 18.62 ns |
-| A/B arbitration allocation | 2 cycles ≈ 6.21 ns |
-| **Total design budget** | **≈ 42.82 ns — 43 ns class** |
+| Stage | Allocation | Basis |
+|---|---:|---|
+| GTH PMA/PCS + physical path | `~18 ns` | Transceiver budget |
+| Fabric baseline (launch-to-TX-release) | `6 cycles ≈ 18.62 ns` | Routed STA + post-route SDF (single-path) |
+| Line A/B arbitration | `2 cycles ≈ 6.21 ns` | 2-cycle registered arbiter budget |
+| **Total A/B wire-to-wire** | **≈ 42.82 ns (43 ns class)** | **Architecture target — KU040 P50/P99/P99.9 pending** |
 
-The six-cycle baseline uses the project's upstream launch-to-TX-release accounting; the extra two cycles are the arbitration allocation. The ~18 ns transceiver allowance is a design budget. The 43 ns figure is the integrated architecture target; end-to-end hardware latency and its P99.9 will be measured with the planned independent timestamp system.
+### Core Design Rules
 
-The single-path architecture has been through post-implementation SDF timing simulation. The Golden GTH IP is frozen with dual bypass; scrambled RAW32 optical RX/TX, automatic alignment, OMD-C parsing and A/B arbitration have been demonstrated on hardware.
+- **Deterministic clocking:** RX/TX dual buffer bypass, same-domain payload datapath, explicit clock/reset ownership. No Triple-FF on multi-bit payloads (1-bit status/control only).
+- **Bounded fast path:** Fixed-field parsing, registered pipeline boundaries, `<= 2` LUT levels on the GTH RX data path.
+- **Physical-first closure:** Fanout (`> 12` on critical control nets reviewed/replicated), LUT depth, Pblock locality, and routing geometry verified in post-route `report_timing` and SDF — never trusted from RTL or synthesis alone.
+- **Arbitration discipline:** 2-cycle chunked replicated one-hot arbiter keyed by `SeqNum` (never raw packet-byte equality); precomputed eligibility before final mux, replicated per-chunk selects, separated `out_valid`/TX release control.
 
-## A/B Arbitration — Hardware Evidence
+---
 
-### Case 1 — Line A Only
+## Silicon Proof (2026-11-26)
 
+### 1. Line A/B Arbitration — On-Board Hardware Cases
+
+| Case | Scenario | Outcome |
+|---|---|---|
+| Case 1 | Line A only | **PASS** — advances through arbitration to TX |
+| Case 2 | A/B same-cycle duplicate | **PASS** — arbitrated and released once |
+| Case 3 | A/B one-cycle-late duplicate | **PASS** — late duplicate suppressed, message advances to TX |
+| Case 4 | Payload conflict | **PASS** — conflict detected, arbitration halts |
+
+#### Case 1 — Line A Only
 ![Line A only](img/2026-11-26_ab_case1_line_a_only.png)
 
-**PASS:** Line A advances through arbitration and reaches TX.
-
-### Case 2 — A/B Same-Cycle Duplicate
-
+#### Case 2 — A/B Same-Cycle Duplicate
 ![A/B same-cycle duplicate](img/2026-11-26_ab_case2_same_cycle_duplicate.png)
 
-**PASS:** Simultaneous A/B duplicates are arbitrated and released once.
-
-### Case 3 — A/B One-Cycle-Late Duplicate
-
+#### Case 3 — A/B One-Cycle-Late Duplicate
 ![A/B one-cycle-late duplicate](img/2026-11-26_ab_case3_one_cycle_late_duplicate.png)
 
-**PASS:** The one-cycle-late duplicate is suppressed while the message advances to TX.
-
-### Case 4 — Conflict Detection and Arbitration Stop
-
+#### Case 4 — Conflict Detection & Arbitration Stop
 ![Conflict detection and arbitration stop](img/2026-11-26_ab_case4_conflict_stop.png)
 
-**PASS:** A conflict is detected and arbitration stops.
-
-More hardware and timing results: [Evidence Chain](EVIDENCE_CHAIN.md).
-
-## Current Architecture
-
-**GTH RAW32 → RX capture / normalization / framing → HKEX OMD-C parser → A/B arbitration → TX release.**
-
-The laboratory TX scrambles RAW32 traffic and sends it over SFP+; the RX path recovers packet words and presents a fixed parser interface. Alignment acquisition and packet framing are owned by the RX path. The reusable Golden GTH configuration is the starting point for future CME, LSE and NASDAQ laboratory projects.
-
-- RX/TX dual Buffer Bypass and 125 MHz QPLL0 reference.
-- Same-domain payload processing with explicit clock and reset ownership.
-- Fixed-field parsing, bounded control and registered pipeline boundaries.
-- LUT depth, fanout, placement and routing treated as first-class design constraints.
-- RTL simulation, routed STA, SDF timing simulation and on-board ILA evidence.
+Full hardware and timing archive: **[Evidence Chain](EVIDENCE_CHAIN.md)**.
 
 ---
 
-## Built From Almost Nothing — 2026 2.10
+### 2. Golden GTH IP & Optical RAW32 Bring-Up
 
-Some people may assume that this project came from a well-equipped lab, a research group, or an institutional environment.
+Frozen on 2026-11-26 (building on the 2026-07-14 GTH Top milestone): scrambled RAW32 transmitted over SFP+, captured on RX, aligned, and reconstructed into the original OMD-C packet.
 
-It did not.
+#### Routed Timing (`3.1 ns` fixed-phase requirement)
 
-This project was not built in a university lab. There is no professor behind it, no research group, no company team, no hidden institutional support, and no ready-made hardware lab.
+| Path / Group | Metric | Result |
+|---|---|---:|
+| RX clock group | Setup slack | `+1.223 ns` |
+| RX clock group | Hold slack | `+0.012 ns` |
+| RX clock group | Pulse-width slack | `+0.564 ns` |
+| GTH RX → first capture FF | Setup slack | `+1.316 ns` |
+| GTH RX → first capture FF | Data path delay | `1.708 ns` |
+| GTH RX → first capture FF | Logic levels | `0` |
 
-This was the starting environment:
+![ZU15EG physical implementation and RX timing](img/Snipaste_2026-11-26_04-58-17.png)
 
-- one laptop
-- one desk lamp
-- one pen
-- public documentation
-- repeated engineering iteration
+#### Captured-Stream RX-to-Parser Simulation
 
-Every RTL file, every testbench, every timing report, every post-simulation result, every architecture revision, and every physical-layer correction came from independent learning: reading documentation, writing code, breaking assumptions, debugging simulations, studying timing paths, and learning how FPGA hardware actually behaves through FDREs, LUTs, routing wires, GTH configuration, CDC boundaries, and post-implementation evidence.
+`9.320 ns` RX-to-parser cursor interval (XSim, not wire-to-wire): `locked=1`, `marker_error=0`, valid Add Order decoded (`size = 0x0020`, `type = 0x001E`).
 
-This repository is the record of that process.
+![HKEX OMD-C RX-to-parser simulation](img/Snipaste_2026-11-26_05-04-33.png)
 
----
+#### Optical Hardware ILA (RX & TX)
 
-## The Logic Arena
+RX ILA shows live raw GTH traffic, normalized words, and probe flags decoded back to the original OMD-C packet; TX ILA shows the live scrambled RAW32 stream feeding GTH TX.
 
-I am open to serious technical discussion, adversarial review, and collaboration around FPGA market-data infrastructure, deterministic latency, transceiver bring-up, and nanosecond-scale timing closure.
+![RX optical hardware ILA](img/Snipaste_2026-11-26_05-45-35.png)
 
-**Email:** `ruansheng333@gmail.com`  
-**Status:** open for deep-dive technical discussion and advisory work.
-
----
-
-# Engineering Log
-
-The dated entries below record the progression from initial RTL and physical timing research to the completed November optical RX/TX and A/B arbitration milestones.
+![TX scrambled RAW32 hardware ILA](img/Snipaste_2026-11-26_05-45-46.png)
 
 ---
 
-## 2026-03-18 — Initial ZU15EG Physical Timing Log
+## Milestones
 
-### Stage 1: Datapath Routing & Net Delay Suppression
-
-![data](img/s1_routing.jpg)
-
-At 322 MHz-class timing, routing delay is not background noise. The first major timing lesson was that **Net Delay** can dominate the path even when **Logic Delay** is already small.
-
-Observed timing direction from this phase:
-
-- Logic delay was pushed under approximately 1 ns in representative paths.
-- Net delay around the 1.5 ns range became the practical enemy.
-- Placement locality and routing shape mattered as much as RTL structure.
-
-The lesson from this phase was simple: a fast-looking RTL path can still fail if the placement creates a long physical route through switch matrices and interconnect tiles.
-
-### Stage 2: Floorplanning & Initial Timing Closure
-
-![Data_Path_Logic](img/s2_floorplan.jpg)
-
-This phase introduced stricter physical isolation and Pblock-driven locality.
-
-Reported metrics from the original implementation log:
-
-- **WNS:** +0.708 ns
-- **WHS:** +0.024 ns
-- **Failing endpoints:** 0
-
-This stage established setup and hold closure through physical implementation and placement locality.
-
-### Stage 3: Full Pipeline Squeeze @ 322 MHz
-
-![Timing_Summary](img/s3_timing.jpg)
-
-![Clock_Tree](img/4ltigoriena_sim1.png)
-
-As the parser grew, the timing window became more constrained. This phase established the habit of reading the implementation result as a physical object rather than treating synthesis as the final answer.
-
-Reported metrics from this stage:
-
-- **WNS:** +0.472 ns
-- **WHS:** +0.030 ns
-- **Failing endpoints:** 0 across 542 endpoints
-
-This stage also made clear that clock tree behavior, register placement, routing detours, and fanout cannot be discussed separately from RTL.
+- [x] RTL architecture and functional simulation
+- [x] 10,000-packet stress-test simulation (`10,000 / 10,000` zero-loss)
+- [x] Post-route STA and SDF timing simulation
+- [x] ZU15EG board bring-up and GTH Top architecture
+- [x] Golden GTH IP — RX/TX Dual Buffer Bypass
+- [x] Scrambled RAW32 optical TX and RX recovery
+- [x] Automatic RX alignment and packet framing on optical link
+- [x] HKEX OMD-C parser and optical RX/TX on hardware
+- [x] Line A/B arbitration, duplicate suppression, and conflict stop on hardware
+- [ ] 10GbE NIC market-data replay
+- [ ] Independent KU040 hardware nanosecond timestamping
+- [ ] Wire-to-wire latency distribution (`P50 / P99 / P99.9`)
 
 ---
 
-## 2026-04-29 — Phase 3 RX-Parser-TX Single-Channel Validation
+## Engineering Log (2026-03 – 2026-08)
 
-### I. Latency Validation: Waveform Snapshot
+<details>
+<summary><strong>2026-08-14 — 40 ns Research Blade Resumed &amp; Python A/B Reference Model</strong></summary>
 
-![Physical_Mapping](img/enasim4x2_.png)
+- Restored the dated engineering-log baseline from **2026-07-07 22:55:54 +08:00** (commit `873df2f0f747b98e43f364358faa6bdc6fd45cbf`, RX Buffer ON baseline + V1 40 ns research blade).
+- Committed self-owned dual-line A/B reference simulation at `a962a69a38468b3421142d4a2d086cd358a63229` (**2026-08-14 15:52:23 UTC**); positive, payload-conflict, and missing-sequence paths all pass.
+- **Reference contract:**
+  - Keyed by `SeqNum`, never raw packet-byte equality.
+  - Single release on A/B duplicates; stale duplicates dropped explicitly.
+  - Missing expected `SeqNum` blocks `SeqNum + 1` (no silent gap skipping).
+  - A/B payload disagreement triggers terminal conflict stop (Fast Candidate model).
+  - Fixed 2-cycle decision-to-visible boundary with gap-wait cycles accounted separately.
+- **2-cycle (`6.21 ns`) hardware constraints:** no full 32-bit sequence compare inside the final mux cycle; no wide `if/else` priority chains; no unreplicated select nets driving 64-bit/96-bit muxes; chunked replicated one-hot AND-OR muxing verified post-route.
 
-This phase explored the direct RX-to-parser timing model under GTH Raw Mode assumptions. The waveform evidence was used to study deterministic cycle behavior from Start-of-Packet detection into parser output signaling.
+</details>
 
-### II. Implementation Details: Synthesis Schematic
+<details>
+<summary><strong>2026-07-07 — RX Buffer ON Bring-Up Baseline</strong></summary>
 
-![Manual_Routing](img/朽木冬子_5.png)
+- Brought up an **RX Buffer ON + TX Buffer Bypass** baseline on ZU15EG to isolate RX clocking, reset, alignment, and link stability independently before locking dual buffer bypass in the November Golden GTH freeze.
 
-The purpose of this schematic phase was to inspect whether RTL intent actually mapped to the expected primitive-level structure.
+</details>
 
-Key physical concerns in this phase:
+<details>
+<summary><strong>2026-07-03 — Real Hardware Phase Begins (ZU15EG + 10G Optical Setup)</strong></summary>
 
-- FDRE ownership of data and valid signals
-- LUT depth on parser control paths
-- whether direct mappings remained local or became routed detours
-- whether debug/demo outputs distorted the fast-path structure
+Ordered the ZU15EG board and 10G optical test gear to move from simulation and STA into silicon bring-up: GTH PHY validation, PRBS31/BER, Eye Scan, Raw Mode, RX Buffer ON baseline, TX Buffer Bypass, post-route STA/SDF, and single-lane optical market-data bring-up.
 
-The schematic inspection established the relationship between RTL structure, primitive mapping and routed timing.
+![FPGA](img/FPGA.jpg)
 
-### III. Static Timing Report Summary
+</details>
 
-Reported metrics preserved from this stage:
+<details>
+<summary><strong>2026-06-24 — Deterministic Pipeline &amp; Post-Route SDF Update</strong></summary>
 
-- **Timing constraints:** met
-- **Failing endpoints:** 0 across 542 endpoints
-- **WNS:** +0.472 ns
-- **WHS:** +0.030 ns
+- Locked fixed-cycle RX normalization, parser, arbitration, and TX release boundaries with transceiver latency budgeted explicitly.
+- Evaluated the fabric pipeline via post-route SDF simulation and upgraded the testbench for packet-validity handling, RX ownership, and physical-layer modeling ahead of July board delivery.
 
-The tested fabric implementation met its timing constraints.
+</details>
 
-### Proprietary Constraint Policy
+<details>
+<summary><strong>2026-05-18 — 100% Zero-Loss Simulation (10,000 / 10,000) &amp; Zero-Detour Routing | WNS +0.593 ns</strong></summary>
 
-Detailed XDC/TCL constraints, exact coordinate mappings, LOC/BEL assignments, and physical placement strategy are not published in this repository. The public repository shows architecture, testbench direction, timing evidence, and development logs; the proprietary physical implementation scripts remain private.
+Completed Phase 1 (pre-university simulation target) with **10,000 / 10,000** packets captured and **0 added pipeline cycles**.
 
----
+- **Routed STA:** `WNS +0.593 ns` (critical control paths), logic delay `~0.176 ns`, `1` logic level on tested paths.
+- **Root-cause fixes that eliminated the final 2.2% loss:**
+  1. Replaced generic elastic buffering with deterministic phase/alignment ownership; banned Triple-FF on multi-bit payload buses.
+  2. Flattened critical combinational cones to `<= 2` LUT levels on the GTH RX data path.
+  3. Locked fast-path locality with TCL Pblocks configured to fail loudly if endpoints go missing.
+- **Zero-detour routing:** cut Manhattan distance and switchbox hops directly, verified by `report_timing`.
 
-## VU9P Matrix Scaling & SLR Isolation
+![tcl](img/tclover2.png)
 
-### Stage NEW: VU9P Matrix Scaling & SLR Isolation
+![device](img/device1.png)
 
-Scaling the core engine to VU9P introduced a different physical enemy: die size and SLR boundary pressure.
+![pysim3](img/pysim3.png)
 
-Original reported metrics:
+![Vivado_routing1](img/routing1.png)
 
-- **WNS:** +2.011 ns
-- **WHS:** +0.159 ns
-- **Net Delay:** 0.760 ns
-- **Logic Delay:** 0.217 ns
+![Vivado_routing2](img/routing2.png)
 
-The key lesson was that interconnect dominated logic delay even more clearly in the larger device context. SLR placement is not a cosmetic floorplanning choice; crossing large physical regions can add nanosecond-scale penalty.
+</details>
 
-### Stage 2: High-Fanout Congestion Management & Routing Matrix Pressure
+<details>
+<summary><strong>2026-05-15 — IEEE 802.3 Refactor (v0.7-Alpha: 10% → 71.3%) &amp; Public Stress Test (9,974 / 10,202 = 97.8%)</strong></summary>
 
-![Output_Waveform](img/tkyou_6.png)
+### Public Stress Test (`9,974 / 10,202` — `97.8%`)
 
-High-fanout controls such as `packet_valid`, `sof_detect`, parser enable, and arbitration select lines can become physical routing problems before they become logical problems.
+Injected clock skew / ppm offset, ps-scale random jitter, and sub-ns phase perturbation against raw HKEX OMD-C binary traffic to isolate the final `2.2%` loss tail.
 
-Practical rule established in this phase:
+```text
+/sim/tb_omdc_top.v   : physical-layer stress testbench
+/sim/raw_data.hex    : HKEX OMD-C raw binary stream dataset
+```
 
-- fanout above roughly 12 on critical controls must be reviewed
-- register replication is preferred over allowing a global control net to drive a wide mux field
-- locality must be checked in the implemented design, not assumed from RTL hierarchy
+![Vivado_Sim_1](img/12sim3_.png)
 
-![rooting](img/shio_7.png)
+![Vivado_Sim_2](img/13sim3_2.png)
 
-This reinforced the rule that moderate fanout can become a timing problem when it forces the router to bridge distant CLEM/CLB regions.
+![Vivado_Sim_3](img/14sim3_3.png)
 
----
+### First Public Simulation Release (`v0.7-Alpha`, `~10% → 71.3%`)
 
-## Physical-Layer Control Notes
-
-### Manual Placement, Logic Levels, and Latency
-
-Physical implementation priorities:
-
-- A path with **0 reported logic levels** still has route delay, clock uncertainty, setup requirement, and hold requirement.
-- A direct-looking route in Device View must still be verified by `report_timing`.
-- Manual placement can reduce detours, but it can also create congestion if the Pblock is wrong or too tight.
-- Timing closure is a physical report, not a visual impression.
-
-### Art on Silicon / Routing Evidence
-
-![new_art](img/utou_8.png)
-
-![new_art](img/yuki_9.png)
-
-Device views from the routing and placement optimization experiments.
-
-### New Simulation
-
-![SIM](img/10sim2_1.png)
-
-![SIM](img/11sim2_2.png)
-
-Simulation established functional behavior and pipeline timing before the subsequent GTH hardware experiments.
-
----
-
-## Technical Specification & Performance Edge — Historical Summary
-
-The early public specification emphasized several aggressive ideas:
-
-- GTH PMA/PCS bypass exploration
-- 128-to-64 sliding-window experiments
-- parallel preamble/SFD sniffing
-- CARRY8-assisted validation logic
-- fixed-stage deterministic pipeline structure
-
-Design principles established during these experiments:
-
-- Sliding-window experiments informed the fixed parser interface and alignment architecture.
-- A **parallel preamble scanner** is useful during alignment, but it must not remain as a high-fanout steady-state scanner that loads the critical path.
-- **CARRY8** is useful only where its physical carry chain actually reduces delay and where post-route timing confirms it.
-- Account for deterministic pipeline latency in cycles and nanoseconds.
-
-### Hardcore Timing Metrics — Historical Post-Implementation Notes
-
-Preserved metrics from the original log:
-
-- **WNS:** +0.511 ns under a 1.2 ns cross-module deadline
-- **WHS:** +0.009 ns
-- **Reported Logic Level:** 0 on selected paths
-
-The selected implementation achieved positive setup and hold slack under its reported constraints.
-
-### Next Python Test
-
-![SIM](img/pythontest_1.png)
-
----
-
-## 2026-05-15 — First Public Simulation Release
-
-### Major Milestone: IEEE 802.3 Framework Refactor & OMD-C Throughput Breakthrough
-
-**Current status at that time:** v0.7-Alpha Refactored
+Refactored into an IEEE 802.3 / OMD-C simulation framework, jumping packet capture from `~10%` to **71.3%** and exposing real FSM / packet-validity bugs.  
+*Acknowledgement: Frank Bruno’s high-speed serial-interface work was a key reference during this stage.*
 
 ![Overview](img/over1.png)
 
@@ -304,318 +217,90 @@ The selected implementation achieved positive setup and hold slack under its rep
 
 ![Python_Sim_2](img/pythonsim2_2.png)
 
-At this point the project moved from isolated timing experiments toward a more complete IEEE 802.3 / OMD-C simulation framework.
+</details>
 
-Historical result preserved from the original log:
+<details>
+<summary><strong>Early Exploration &amp; VU9P Matrix Scaling | VU9P WNS +2.011 ns, Cross-Module WNS +0.511 ns</strong></summary>
 
-- packet capture improved from roughly 10% to **71.3%**
-- test data and testbench direction began moving toward public reproducibility
-- the framework started exposing real parser-state and packet-validity issues
+### Early Architecture Notes &amp; Historical STA
 
-Special acknowledgement preserved:
+- Explored GTH PMA/PCS bypass, 128-to-64 sliding-window alignment, parallel preamble/SFD sniffing (kept in alignment only — never as steady-state critical-path load), and `CARRY8` validation (kept only where post-route timing improves).
+- **STA (1.2 ns cross-module deadline):** `WNS +0.511 ns` | `WHS +0.009 ns` | `0` logic levels.
 
-Frank Bruno’s high-speed serial-interface insights were an important external influence during this phase.
+![SIM](img/pythontest_1.png)
 
-### Next Steps From This Phase
+### VU9P SLR Isolation &amp; High-Fanout Control
 
-The immediate target after this release was to map the remaining loss mechanism and correct the FSM / packet-validity handling without adding latency.
+- **VU9P STA:** `WNS +2.011 ns` | `WHS +0.159 ns` | Net Delay `0.760 ns` | Logic Delay `0.217 ns`.
+- Interconnect and SLR crossings dominate logic delay; control fanout (`packet_valid`, `sof_detect`, parser enable, arbiter select) above `~12` triggers replication rather than bridging distant CLEM/CLB columns.
+- Even `0`-logic-level paths carry route delay, clock uncertainty, setup, and hold — always verify Device View routes with `report_timing`.
 
----
+![Output_Waveform](img/tkyou_6.png)
 
-## Update: Cracking the 9,900+ Barrier & Public Stress Test Release
+![rooting](img/shio_7.png)
 
-The next public stress-test milestone achieved:
+![new_art](img/utou_8.png)
 
-- **9,974 / 10,202** packet captures
-- approximately **97.8%** success rate under the then-current simulation assumptions
-- public stress test using `tb_omdc_top.v` and `raw_data.hex`
+![new_art](img/yuki_9.png)
 
-![Vivado_Sim_1](img/12sim3_.png)
+![SIM](img/10sim2_1.png)
 
-### What Was Inside the Stress Test
+![SIM](img/11sim2_2.png)
 
-The testbench attempted to model harsher physical-layer conditions than an ideal single-clock parser test:
+</details>
 
-- clock skew / ppm offset concept
-- random jitter injection at ps-scale simulation resolution
-- sub-ns phase perturbation experiments
-- raw-data stream ingestion through the simulation framework
+<details>
+<summary><strong>2026-04-29 — Phase 3 Single-Channel RX-Parser-TX Validation | WNS +0.472 ns, 0 / 542 Failing</strong></summary>
 
-This simulation established a stress-test framework for the subsequent hardware development.
+- **STA:** `WNS +0.472 ns` | `WHS +0.030 ns` | `0 / 542` failing endpoints.
+- Audited waveform determinism from SOP to parser valid under GTH Raw Mode assumptions and inspected synthesis schematics for FDRE ownership, parser LUT depth, routing detours, and debug-port isolation.
 
-![Vivado_Sim_2](img/13sim3_2.png)
+![Physical_Mapping](img/enasim4x2_.png)
 
-### The Final 2.2%
+![Manual_Routing](img/朽木冬子_5.png)
 
-At this time the remaining loss was treated as the final frontier of the simulated RX/parser system.
+</details>
 
-![Vivado_Sim_3](img/14sim3_3.png)
+<details>
+<summary><strong>2026-03-18 — Initial ZU15EG Physical Timing Log | WNS +0.708 ns → +0.472 ns @ 322 MHz</strong></summary>
 
-### Repository Structure — Simulation
+- **Stage 1 (Routing &amp; Net Delay):** Logic delay `< ~1 ns`, while net delay (`~1.5 ns`) dominated — placement locality matters as much as RTL.
+- **Stage 2 (Pblock Floorplan):** `WNS +0.708 ns` | `WHS +0.024 ns` | `0` failing endpoints.
+- **Stage 3 (Full Pipeline @ 322 MHz):** `WNS +0.472 ns` | `WHS +0.030 ns` | `0 / 542` failing endpoints.
 
-```text
-/sim/tb_omdc_top.v   : high-precision physical-layer testbench
-/sim/raw_data.hex    : HKEX OMD-C raw binary stream test dataset
-```
+![data](img/s1_routing.jpg)
 
----
+![Data_Path_Logic](img/s2_floorplan.jpg)
 
-## Zero-Detour Manifesto — Routing Geometry Notes
+![Timing_Summary](img/s3_timing.jpg)
 
-The original Zero-Detour section focused on direct routing geometry and the desire to eliminate unnecessary detours.
+![Clock_Tree](img/4ltigoriena_sim1.png)
 
-Routing objectives:
-
-- Short Manhattan distance can reduce route delay.
-- Fewer switchbox hops can reduce uncertainty and skew.
-- Use implemented timing reports to evaluate the resulting physical routes.
-
-![Vivado_routing1](img/routing1.png)
-
-![Vivado_routing2](img/routing2.png)
-
-Physical routing geometry remains central to SnowSakura’s latency optimization.
+</details>
 
 ---
 
-## 2026-05-18 — 100% Zero-Loss Simulation Completion
+## Background
 
-This milestone marked completion of the first major pre-university simulation target.
-
-Historical result preserved:
-
-- **10,000 / 10,000** packet ingestion in the test stream
-- no added pipeline cycle in that simulation architecture
-- retained the low-latency wire-to-wire design objective
-
-![tcl](img/tclover2.png)
-
-### Simulation Report — Vivado XSim
-
-Selected paths showed one reported logic level in the tested netlist.
-
-### How the Final Loss Was Removed — Physical-Layer Breakdown
-
-1. **CDC / phase handling discipline**  
-   The design moved away from relying on generic elastic buffering and toward deterministic phase/alignment ownership. Current rule: multi-bit payload CDC cannot be “fixed” by Triple-FF; only 1-bit status/control synchronization can use Triple-FF safely. Payload must be same-domain, phase-related, or explicitly normalized.
-
-2. **Combinational logic gating discipline**  
-   Critical paths were flattened and reviewed for logic-level count. Current rule: <=2 LUT layers in the GTH RX Data Path is the design limit, and it must be verified after implementation.
-
-3. **TCL-locked floorplanning and timing closure**  
-   Pblocks and physical constraints were used to keep the fast path local. Current rule: XDC/TCL constraints are part of the design, and missing endpoints should fail loudly rather than silently falling back.
-
-Preserved reported metric from this phase:
-
-- **WNS:** +0.593 ns on critical control paths in the tested implementation
-- **Total Logic Delay:** approximately 0.176 ns on selected paths
-
-![device](img/device1.png)
-
-![pysim3](img/pysim3.png)
+Started solo on **2026-02-10** — no university lab, no professor, no research group, no company backing. Just one laptop, one desk lamp, one pen, vendor documentation, and relentless iteration against real FDREs, LUTs, routing wires, GTH configuration, CDC boundaries, and post-route timing reports.
 
 ---
 
-## Phase 1 Complete — Pre-University Milestone
+## Repository Scope
 
-As of the May 18 milestone, the single-path parser had reached the first public simulation target under the available test environment.
-
-This completed the initial simulation milestone and established the foundation for ZU15EG + SFP hardware integration.
-
----
-
-## Historical Design Direction — Dual-Path Line A/B Arbitration & Recovery
-
-HKEX OMD-C dual multicast lines introduce a different problem from physical RX alignment. Packet loss, duplicate packets, delayed packets, and gap recovery are network/protocol-layer concerns and must not be confused with Ethernet bit/block/byte alignment.
-
-The next architecture layer must ingest both Line A and Line B, choose the first valid packet, mask duplicates, detect gaps, and prepare a recovery signal without blowing the latency budget.
-
-### The 2-Cycle Arbitration Challenge
-
-The Line A/B arbitration allocation is **2 cycles**, approximately **6.21 ns** at the nominal 322.265625 MHz RAW32 clock.
-
-Within that physical budget, the design must avoid:
-
-- full 32-bit sequence comparison inside the final mux cycle
-- wide if/else priority structures
-- unreplicated select signals driving 64-bit or 96-bit muxes
-- global high-fanout control nets
-
-The intended direction is a **chunked replicated one-hot arbiter**:
-
-- precompute eligibility before the final arbitration cycle
-- replicate local controls by payload chunk
-- use one-hot AND-OR muxing instead of wide priority muxing
-- keep `out_valid` / TX release control separate from payload chunk selection
-- verify that replication survives synthesis and implementation
-
-This section records the earlier arbitration design direction; the four current on-board A/B cases are shown above.
+| Public (This Repo) | Private Lab |
+|---|---|
+| Architecture &amp; latency budgets | Raw Mode production RTL |
+| Timing, SDF, and on-board ILA evidence | XDC/TCL placement &amp; Pblock coordinates |
+| Simulation stress-test direction (`/sim`) | LOC/BEL mappings &amp; proprietary constraints |
+| Engineering logs &amp; [Evidence Chain](EVIDENCE_CHAIN.md) | Phase/alignment calibration scripts |
 
 ---
 
-## 2026-06-24 — Deterministic Research Architecture Update
+## Contact & Collaboration
 
-The original architecture established a fixed-cycle RX normalization, parser, arbitration and TX release datapath, with GTH transceiver latency included in the design budget.
+Open to adversarial technical review, deep-dive engineering discussions, and advisory work on FPGA market-data infrastructure, transceiver bring-up, and nanosecond timing closure.
 
-Post-route SDF timing simulation was used to evaluate the FPGA fabric architecture and its registered boundaries.
-
-A revised testbench improved packet-validity handling, RX ownership and physical-layer modeling. The next milestone was real SFP hardware integration.
-
-The ZU15EG board purchase plan moved forward to July, with real SFP hardware validation as the next proof layer.
-
----
-
-## Development Milestones
-
-- [x] RTL architecture and functional simulation
-- [x] 10,000-packet simulation stress test
-- [x] Post-route timing and SDF simulation studies
-- [x] ZU15EG board bring-up and GTH Top architecture
-- [x] Golden GTH IP — RX/TX Dual Buffer Bypass
-- [x] Scrambled RAW32 optical transmission and RX recovery
-- [x] Automatic RX alignment and packet framing on the optical stream
-- [x] HKEX OMD-C parser and optical RX/TX completed on hardware
-- [x] Line A/B arbitration, duplicate suppression and conflict stop demonstrated on hardware
-- [ ] 10GbE NIC market-data replay
-- [ ] KU040 independent hardware nanosecond timestamping
-- [ ] End-to-end latency measurement including P50, P99 and P99.9
-
----
-
-## 2026-07-03 — SnowSakura Enters Real Hardware Phase
-
-Today I officially ordered the ZU15EG development board and the required 10G optical test setup for SnowSakura-FPGA.
-
-This marks the transition from architecture-level design to real silicon validation.
-
-Until now, the project has mainly focused on RTL structure, GTH latency modeling, XDC constraints, post-route timing strategy, and OMD-C fast-path architecture.
-
-From this point forward, the project moves toward real hardware experiments:
-
-- ZU15EG board bring-up
-- GTH physical-layer validation
-- PRBS31 and BER testing
-- Eye Scan analysis
-- Raw Mode validation
-- RX Buffer ON stable delivery baseline
-- TX Buffer Bypass validation
-- post-route STA and timing simulation
-- single-lane low-latency market-data path validation
-
-The long-term direction remains clear:
-
-To build a deterministic ultra-low-latency FPGA path for HKEX OMD-C market data, with all claims backed by physical evidence from real hardware, not only simulation.
-
-SnowSakura-FPGA is no longer just an RTL plan.
-
-It is now moving onto real hardware.
-
-![FPGA](img/FPGA.jpg)
-
----
-
-## 2026-07-07 — RX Buffer ON Bring-up Baseline
-
-The July hardware experiments introduced an RX Buffer ON baseline with TX Buffer Bypass to isolate receive clocking, reset, alignment and link behavior on ZU15EG. The dual-buffer-bypass architecture was retained as the low-latency development direction. Both experiments contributed to the Golden GTH configuration completed in November.
-
----
-
-## 2026-08-14 — 40ns Research Blade Resumed
-
-This update restores the README to the dated engineering-log form recorded at **2026-07-07 22:55:54 +08:00**, commit `873df2f0f747b98e43f364358faa6bdc6fd45cbf`. That timestamp remains the historical record of the RX Buffer ON baseline and the preserved Version 1 40ns research blade.
-
-Development resumed on the low-latency architecture, starting with an independent dual-line A/B arbitration reference simulation.
-
-### A/B reference architecture
-
-- Message-level Line A/B arbitration keyed by `SeqNum`, never packet-byte equality.
-- One output for A/B duplicates; stale duplicates are explicitly removed.
-- A missing expected `SeqNum` blocks `SeqNum + 1`; a gap is not silently skipped.
-- A/B payload disagreement is a terminal conflict for the Fast Candidate model.
-- The reference simulation keeps a fixed two-cycle decision-to-visible boundary and separately counts gap-wait cycles.
-
-The first self-owned Python reference simulation is committed at `a962a69a38468b3421142d4a2d086cd358a63229`, dated **2026-08-14 15:52:23 UTC**. Its positive path, payload-conflict path, and missing-sequence path all pass. The next implementation boundary is the real parser's registered event contract, followed by a bounded two-cycle FDRE/LUT/CARRY8 arbiter and then post-route STA/SDF evidence.
-
----
-## 2026-11-26 — Golden GTH IP Frozen: Optical RAW32 on Silicon
-
-On July 14, SnowSakura reached its GTH Top milestone. On November 26, the **Golden GTH IP freeze** completes the reusable transceiver foundation: Vivado 2022.2, GT Wizard 1.7, X0Y6/X0Y7, X0Y7 TX/RX master, 10.3125 Gb/s RAW32, QPLL0 and **TX/RX Buffer Bypass**.
-
-The laboratory optical path sends scrambled data through SFP+, captures the RX stream and reconstructs the OMD-C test packet. The four captures below show the implementation, simulation, RX and TX evidence.
-
-### Physical implementation and RX timing
-
-![ZU15EG physical implementation and RX timing](img/Snipaste_2026-11-26_04-58-17.png)
-
-| Timing metric | Displayed result |
-|---|---:|
-| RX clock group setup slack | +1.223 ns |
-| RX clock group hold slack | +0.012 ns |
-| RX clock group pulse-width slack | +0.564 ns |
-| GTH RX to first capture-register setup slack | +1.316 ns |
-| GTH RX to first capture-register data path delay | 1.708 ns |
-| Reported logic levels on that path | 0 |
-
-The displayed paths belong to the fixed-phase implementation at a displayed 3.1 ns requirement.
-
-### Captured-stream RX-to-parser simulation
-
-![HKEX OMD-C RX-to-parser simulation](img/Snipaste_2026-11-26_05-04-33.png)
-
-The waveform displays a **9.320 ns** cursor interval, with `locked=1`, `marker_error=0`, and a parser-valid event identifying message size `0x0020` and type `0x001E` (Add Order). This is a displayed simulation interval, not the wire-to-wire measurement.
-
-### RX optical hardware ILA
-
-![RX optical hardware ILA](img/Snipaste_2026-11-26_05-45-35.png)
-
-The RX ILA shows changing raw GTH data, normalized output activity and RX probe flags during the optical laboratory capture. The laboratory capture was decoded into the original OMD-C packet.
-
-### TX optical hardware ILA
-
-![TX scrambled RAW32 hardware ILA](img/Snipaste_2026-11-26_05-45-46.png)
-
-The TX ILA shows the changing scrambled RAW32 words presented to the GTH transmit path.
-
-### Next targets
-
-1. Add 10GbE NIC market-data replay.
-2. Build independent KU040 hardware nanosecond timestamping and measure P50, P99 and P99.9 end-to-end latency.
-3. Extend the same engineering foundation to CME, LSE and NASDAQ.
-
----
-
-## Public / Private Boundary
-
-Public repository:
-
-- architecture notes
-- selected timing screenshots
-- stress-test direction
-- development log
-- selected measurement direction
-- public evidence chain
-
-Private lab:
-
-- Raw Mode RTL
-- exact XDC/TCL placement strategy
-- exact Pblock coordinates
-- LOC/BEL mappings
-- phase/alignment calibration scripts
-- proprietary implementation constraints
-
-The public repository presents architecture, selected timing and hardware results. Implementation RTL and physical optimization techniques remain private.
-
----
-
-## Collaboration
-
-### Roadmap and availability
-
-By my second-year summer at university, I will continue building SnowSakura and extend it across the full range of targeted binary market-data protocols. The public evidence chain will be expanded progressively as each layer is completed: protocol-validation results, post-route STA, SDF timing simulation, hardware link evidence, and measured results.
-
-From my second-year summer onward, I will be available to discuss **IP-isolated internships** and **NDA-based technical engagements**. Firms, hedge funds, and specialist recruiters in **Hong Kong** or **Singapore** may contact me directly.
+From my **second-year summer** onward, I am open to **IP-isolated internships** and **NDA-based technical engagements** with prop firms, hedge funds, and specialist recruiters in **Hong Kong** or **Singapore**.
 
 **Email:** `ruansheng333@gmail.com`
-
-The public repository will continue to document the engineering direction and supporting evidence. Exact Raw Mode RTL, XDC/TCL physical-implementation strategy, Pblock coordinates, LOC/BEL mappings, and phase/alignment calibration scripts remain private.
